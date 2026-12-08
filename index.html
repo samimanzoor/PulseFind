@@ -351,25 +351,16 @@
 
           if (doc && doc.exists) {
             const role = doc.data().role;
-            const isVerified = doc.data().phoneVerified === true || doc.data().emailVerified === true || user.emailVerified === true;
-            const isComplete = doc.data().profileComplete === true;
-            let dashHref = 'verify-email.html';
-            if (isVerified) {
-              if (!isComplete) {
-                dashHref = role === 'donor' ? 'donor-profile.html' : 'pharmacy-profile.html';
-              } else {
-                dashHref = role === 'donor' ? 'donor.html' : 'provider-dashboard.html';
-              }
-            }
+            const dashHref = role === 'donor' ? 'donor.html' : 'provider-dashboard.html';
             const authLink = document.getElementById('auth-link');
             const heroAuthBtn = document.getElementById('hero-auth-btn');
             
             if (authLink) {
-              authLink.textContent = isVerified ? 'Dashboard' : 'Verify WhatsApp';
+              authLink.textContent = 'Dashboard';
               authLink.href = dashHref;
             }
             if (heroAuthBtn) {
-              heroAuthBtn.textContent = isVerified ? 'Go to Dashboard' : 'Verify WhatsApp';
+              heroAuthBtn.textContent = 'Go to Dashboard';
               heroAuthBtn.href = dashHref;
             }
           }

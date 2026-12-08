@@ -333,7 +333,7 @@
       formSub.textContent = isSignin
         ? 'Sign in to manage your pharmacy inventory or donor availability.'
         : 'Register your medical store or donor profile to join the emergency network.';
-      submitBtn.textContent = isSignin ? 'Sign in ›' : 'Create Account & Verify Email ›';
+      submitBtn.textContent = isSignin ? 'Sign in ›' : 'Create Account ›';
       switchLine.innerHTML = isSignin
         ? 'New to PulseFind? <a href="#" id="switch-link">Create an account</a>'
         : 'Already registered? <a href="#" id="switch-link">Sign in</a>';
@@ -395,6 +395,32 @@
       });
     }
 
+    let isSubmittingAuth = false;
+
+    async function resolveUserRole(uid) {
+      try {
+        const userDoc = await db.collection('users').doc(uid).get();
+        if (userDoc.exists && userDoc.data() && userDoc.data().role) {
+          return userDoc.data().role;
+        }
+      } catch (e) {
+        console.warn('Could not read users doc:', e);
+      }
+      try {
+        const donorDoc = await db.collection('donors').doc(uid).get();
+        if (donorDoc.exists) return 'donor';
+      } catch (e) {}
+      try {
+        const pharmDoc = await db.collection('pharmacies').doc(uid).get();
+        if (pharmDoc.exists) return 'pharmacy';
+      } catch (e) {}
+      return null;
+    }
+
+    function redirectToDashboard(role) {
+      window.location.replace(role === 'donor' ? 'donor.html' : 'provider-dashboard.html');
+    }
+
     document.getElementById('auth-form').addEventListener('submit', (e) => {
       e.preventDefault();
       hideError();
@@ -427,8 +453,9 @@
         }
 
         const phone = normalizePhone(rawPhone);
-        if (!phone || phone.length < 10) {
-          showError('Please enter a valid 10-digit contact phone number.');
+        const cleanPhone = phone.replace(/\D/g, '').slice(-10);
+        if (!cleanPhone || cleanPhone.length !== 10) {
+          showError('Please enter a valid 10-digit phone number.');
           return;
         }
 
@@ -442,14 +469,9 @@
           return;
         }
 
-        const cleanPhone = phone.replace(/\D/g, '').slice(-10);
-        if (!cleanPhone || cleanPhone.length !== 10) {
-          showError('Please enter a valid 10-digit WhatsApp phone number.');
-          return;
-        }
-
+        isSubmittingAuth = true;
         submitBtn.disabled = true;
-        submitBtn.textContent = 'Sending WhatsApp verification code…';
+        submitBtn.textContent = 'Creating account…';
 
         getLocation().then((loc) => {
           return auth.createUserWithEmailAndPassword(email, password)
@@ -458,18 +480,12 @@
               const lat = loc ? loc.lat : null;
               const lng = loc ? loc.lng : null;
 
-              // Obtain authentic Firebase ID token for session binding
-              const idToken = await cred.user.getIdToken(true);
-
               const profile = db.collection('users').doc(uid).set({
                 role,
                 name,
                 area,
                 phone: cleanPhone,
                 email,
-                phoneVerified: false,
-                emailVerified: false,
-                verificationMethod: 'whatsapp_otp',
                 profileComplete: false,
                 createdAt: firebase.firestore.FieldValue.serverTimestamp()
               });
@@ -481,8 +497,6 @@
                     phone: cleanPhone,
                     lat,
                     lng,
-                    phoneVerified: false,
-                    emailVerified: false,
                     profileComplete: false,
                     createdAt: firebase.firestore.FieldValue.serverTimestamp(),
                   })
@@ -494,89 +508,41 @@
                     lat,
                     lng,
                     available: true,
-                    phoneVerified: false,
-                    emailVerified: false,
                     profileComplete: false,
                     createdAt: firebase.firestore.FieldValue.serverTimestamp(),
                   });
 
-              // Send WhatsApp OTP via Cloudflare Worker bound with verified ID token
-              const sendOtpPromise = fetch('https://pulsefind-otp.ritik-choudhary-1-11-2005.workers.dev/send-otp', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  phone: cleanPhone,
-                  idToken: idToken
-                })
-              }).then(async (res) => {
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) {
-                  throw new Error(data.error || 'Failed to send WhatsApp OTP. Please try again.');
-                }
-                return data;
-              });
-
-              return Promise.all([profile, roleDoc, sendOtpPromise]);
+              return Promise.all([profile, roleDoc]);
             });
         })
           .then(() => {
-            sessionStorage.setItem('pulsefind_pending_phone', cleanPhone);
-            window.location.replace('verify-email.html');
+            redirectToDashboard(role);
           })
           .catch((err) => {
+            isSubmittingAuth = false;
             console.error('Signup error:', err);
             showError(err.message || 'Could not create account. Please try again.');
             submitBtn.disabled = false;
-            submitBtn.textContent = 'Create Account & Verify WhatsApp ›';
+            submitBtn.textContent = 'Create Account ›';
           });
 
       } else {
         // Sign in flow
+        isSubmittingAuth = true;
         submitBtn.disabled = true;
         submitBtn.textContent = 'Signing in…';
 
         auth.signInWithEmailAndPassword(email, password)
           .then(async (cred) => {
             const uid = cred.user.uid;
-            let userDoc;
-            try {
-              userDoc = await db.collection('users').doc(uid).get({ source: 'server' });
-            } catch (e) {
-              userDoc = await db.collection('users').doc(uid).get();
+            const userRole = await resolveUserRole(uid);
+            if (!userRole) {
+              throw new Error('No account record found.');
             }
-
-            if (!userDoc.exists) throw new Error('No account record found.');
-            const userData = userDoc.data();
-            const userRole = userData.role;
-            const isLocalVerified = localStorage.getItem('pulsefind_phone_verified_' + uid) === 'true' ||
-                                    sessionStorage.getItem('pulsefind_phone_verified_' + uid) === 'true';
-            const isVerified = userData.phoneVerified === true || userData.emailVerified === true || cred.user.emailVerified === true || isLocalVerified;
-            const isProfileComplete = userData.profileComplete === true;
-
-            if (!isVerified) {
-              if (userData.phone) {
-                sessionStorage.setItem('pulsefind_pending_phone', userData.phone);
-              }
-              window.location.replace('verify-email.html');
-              return;
-            }
-
-            localStorage.setItem('pulsefind_phone_verified_' + uid, 'true');
-            sessionStorage.setItem('pulsefind_phone_verified_' + uid, 'true');
-            sessionStorage.setItem('pulsefind_verification_complete', String(Date.now()));
-            sessionStorage.removeItem('pulsefind_pending_phone');
-
-            if (userRole === 'donor') {
-              const donorDoc = await db.collection('donors').doc(uid).get();
-              const donorComplete = isProfileComplete || (donorDoc.exists && donorDoc.data().profileComplete === true);
-              window.location.replace(donorComplete ? 'donor.html' : 'donor-profile.html');
-            } else {
-              const pharmDoc = await db.collection('pharmacies').doc(uid).get();
-              const pharmComplete = isProfileComplete || (pharmDoc.exists && pharmDoc.data().profileComplete === true);
-              window.location.replace(pharmComplete ? 'provider-dashboard.html' : 'pharmacy-profile.html');
-            }
+            redirectToDashboard(userRole);
           })
           .catch((err) => {
+            isSubmittingAuth = false;
             console.error('Sign in error:', err);
             showError(err.message || 'Invalid email or password.');
             submitBtn.disabled = false;
@@ -603,60 +569,11 @@
 
     auth.onAuthStateChanged(async (user) => {
       document.body.classList.remove('auth-pending');
-      if (user) {
-        // If already logged in, check fresh verification state from server
+      if (user && !isSubmittingAuth) {
         try {
-          let doc;
-          try {
-            doc = await db.collection('users').doc(user.uid).get({ source: 'server' });
-          } catch (e) {
-            doc = await db.collection('users').doc(user.uid).get();
-          }
-          
-          let data = (doc && doc.exists) ? doc.data() : {};
-          let role = data.role;
-          let isComplete = data.profileComplete === true;
-
-          if (!role || !isComplete) {
-            try {
-              const pharmDoc = await db.collection('pharmacies').doc(user.uid).get();
-              if (pharmDoc && pharmDoc.exists) {
-                role = role || 'pharmacy';
-                if (pharmDoc.data() && pharmDoc.data().profileComplete === true) isComplete = true;
-              }
-            } catch (e) {}
-
-            if (!role || !isComplete) {
-              try {
-                const donorDoc = await db.collection('donors').doc(user.uid).get();
-                if (donorDoc && donorDoc.exists) {
-                  role = role || 'donor';
-                  if (donorDoc.data() && donorDoc.data().profileComplete === true) isComplete = true;
-                }
-              } catch (e) {}
-            }
-          }
-
-          role = role || 'pharmacy';
-          const isLocalVerified = localStorage.getItem('pulsefind_phone_verified_' + user.uid) === 'true' ||
-                                  sessionStorage.getItem('pulsefind_phone_verified_' + user.uid) === 'true';
-          const isVerified = data.phoneVerified === true || data.emailVerified === true || user.emailVerified === true || isLocalVerified;
-
-          if (!isVerified) {
-            if (data.phone) {
-              sessionStorage.setItem('pulsefind_pending_phone', data.phone);
-            }
-            window.location.replace('verify-email.html');
-          } else {
-            localStorage.setItem('pulsefind_phone_verified_' + user.uid, 'true');
-            sessionStorage.setItem('pulsefind_phone_verified_' + user.uid, 'true');
-            sessionStorage.setItem('pulsefind_verification_complete', String(Date.now()));
-            sessionStorage.removeItem('pulsefind_pending_phone');
-            if (role === 'donor') {
-              window.location.replace(isComplete ? 'donor.html' : 'donor-profile.html');
-            } else {
-              window.location.replace(isComplete ? 'provider-dashboard.html' : 'pharmacy-profile.html');
-            }
+          const role = await resolveUserRole(user.uid);
+          if (role) {
+            redirectToDashboard(role);
           }
         } catch (err) {
           console.error('Auth state check error:', err);

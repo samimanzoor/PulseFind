@@ -548,78 +548,32 @@
 
     let guardExecuted = false;
 
-    const VERIFICATION_GRACE_PERIOD_MS = 15000;
-
-    function getRecentVerificationGrace() {
-      const raw = sessionStorage.getItem('pulsefind_verification_complete');
-      if (!raw) return { isRecent: false, remainingMs: 0 };
-      const ts = parseInt(raw, 10);
-      if (isNaN(ts)) {
-        return { isRecent: raw === 'true', remainingMs: VERIFICATION_GRACE_PERIOD_MS };
-      }
-      const elapsed = Date.now() - ts;
-      if (elapsed >= 0 && elapsed < VERIFICATION_GRACE_PERIOD_MS) {
-        return { isRecent: true, remainingMs: VERIFICATION_GRACE_PERIOD_MS - elapsed };
-      }
-      return { isRecent: false, remainingMs: 0 };
-    }
-
-    async function fetchAuthoritativeUserData(uid, delayMs = 600) {
-      const grace = getRecentVerificationGrace();
-      // If verification was completed recently, allocate remaining grace period into attempts
-      const attempts = grace.isRecent ? Math.max(3, Math.ceil(grace.remainingMs / delayMs)) : 2;
-
-      let lastUserData = {};
-      let lastServerReadSuccess = false;
-
-      for (let i = 0; i < attempts; i++) {
-        try {
-          const uSnap = await db.collection('users').doc(uid).get({ source: 'server' });
-          if (uSnap.exists) {
-            lastServerReadSuccess = true;
-            const data = uSnap.data() || {};
-            lastUserData = data;
-            if (data.phoneVerified === true || data.emailVerified === true) {
-              return { exists: true, data, isVerified: true, definitive: true };
-            }
-          }
-        } catch (err) {
-          console.warn(`Firestore server fetch attempt ${i + 1} failed:`, err);
-        }
-
-        try {
-          const pSnap = await db.collection('pharmacies').doc(uid).get({ source: 'server' });
-          if (pSnap.exists) {
-            lastServerReadSuccess = true;
-            const data = pSnap.data() || {};
-            if (data.phoneVerified === true || data.emailVerified === true) {
-              return { exists: true, data, isVerified: true, roleOverride: 'pharmacy', definitive: true };
-            }
-          }
-        } catch (err) {}
-
-        if (i < attempts - 1) {
-          await new Promise(r => setTimeout(r, delayMs));
-        }
-      }
-
-      // If within recent verification grace window, do not treat delay in replication as unverified
-      if (grace.isRecent) {
-        console.info('Within recent verification grace window; treating verification as in-flight.');
-        return { exists: true, data: lastUserData, isVerified: true, graceActive: true };
-      }
-
-      // Fallback read for non-recent verification (only when grace period has completely elapsed)
+    async function resolveUserRoleAndProfile(uid) {
+      let userData = {};
+      let role = null;
       try {
-        const fallbackSnap = await db.collection('users').doc(uid).get();
-        if (fallbackSnap.exists) {
-          const data = fallbackSnap.data() || {};
-          const isVerified = data.phoneVerified === true || data.emailVerified === true;
-          return { exists: true, data, isVerified, definitive: lastServerReadSuccess };
+        const uSnap = await db.collection('users').doc(uid).get();
+        if (uSnap.exists) {
+          userData = uSnap.data() || {};
+          role = userData.role || null;
         }
-      } catch (err) {}
+      } catch (err) {
+        console.warn('Could not read users doc:', err);
+      }
 
-      return { exists: false, data: lastUserData, isVerified: false, definitive: lastServerReadSuccess };
+      if (!role) {
+        try {
+          const pharmCheck = await db.collection('pharmacies').doc(uid).get();
+          if (pharmCheck.exists) role = 'pharmacy';
+        } catch (e) {}
+      }
+      if (!role) {
+        try {
+          const donorCheck = await db.collection('donors').doc(uid).get();
+          if (donorCheck.exists) role = 'donor';
+        } catch (e) {}
+      }
+      return { role, userData };
     }
 
     auth.onAuthStateChanged(async (user) => {
@@ -633,54 +587,21 @@
       guardExecuted = true;
 
       try {
-        const { exists, data: userData, isVerified, roleOverride } = await fetchAuthoritativeUserData(user.uid);
-        let role = roleOverride || userData.role;
-
-        if (!role) {
-          const pharmCheck = await db.collection('pharmacies').doc(user.uid).get();
-          if (pharmCheck && pharmCheck.exists) {
-            role = 'pharmacy';
-          } else {
-            const donorCheck = await db.collection('donors').doc(user.uid).get();
-            if (donorCheck && donorCheck.exists) {
-              role = 'donor';
-            }
-          }
-        }
+        const { role, userData } = await resolveUserRoleAndProfile(user.uid);
 
         if (role === 'donor') {
           window.location.replace('donor.html');
           return;
         }
 
-        const isLocalVerified = localStorage.getItem('pulsefind_phone_verified_' + user.uid) === 'true' ||
-                                sessionStorage.getItem('pulsefind_phone_verified_' + user.uid) === 'true';
-        const authVerified = user.emailVerified === true;
-        const verified = isVerified || authVerified || isLocalVerified;
-
-        if (!verified) {
-          sessionStorage.removeItem('pulsefind_verification_complete');
-          sessionStorage.removeItem('pulsefind_phone_verified_' + user.uid);
-          if (userData.phone) {
-            sessionStorage.setItem('pulsefind_pending_phone', userData.phone);
-          }
-          window.location.replace('verify-email.html');
-          return;
-        }
-
-        // Successfully confirmed verification!
-        localStorage.setItem('pulsefind_phone_verified_' + user.uid, 'true');
-        sessionStorage.setItem('pulsefind_phone_verified_' + user.uid, 'true');
-        sessionStorage.removeItem('pulsefind_pending_phone');
-
-        // Role & verification confirmed — show dashboard
+        // Role confirmed — show dashboard
         document.body.classList.remove('auth-pending');
         currentUid = user.uid;
 
         const pharmacyDoc = await db.collection('pharmacies').doc(user.uid).get();
         if (pharmacyDoc.exists) {
           const data = pharmacyDoc.data();
-          document.getElementById('pharmacy-name').textContent = data.name || 'Your Pharmacy';
+          document.getElementById('pharmacy-name').textContent = data.name || userData.name || 'Your Pharmacy';
           
           const areaEl = document.getElementById('pharmacy-area');
           areaEl.textContent = data.area ? `📍 ${data.area}` : '';
@@ -691,7 +612,7 @@
           }
 
           const badgesEl = document.getElementById('pharmacy-badges');
-          badgesEl.innerHTML = '<span class="badge-verified"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="20 6 9 17 4 12"/></svg> WhatsApp verified</span>';
+          badgesEl.innerHTML = '<span class="badge-verified"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="20 6 9 17 4 12"/></svg> Verified Pharmacy</span>';
           if (data.is24Hours) {
             badgesEl.innerHTML += '<span class="tag tag-24h">⏱ Open 24/7</span>';
           } else if (data.openingHours) {
